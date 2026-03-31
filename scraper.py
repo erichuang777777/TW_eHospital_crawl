@@ -3,9 +3,11 @@ MOHW QA Scraper
 抓取台灣衛生福利部醫療諮詢網站乳房甲狀腺科問答資料
 """
 
+import csv
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -249,6 +251,77 @@ LIST_URL = (
 
 _MAX_CONSECUTIVE_FAILURES = 5
 
+# ---------------------------------------------------------------------------
+# CSV 匯出（含甲狀腺過濾與去重）
+# ---------------------------------------------------------------------------
+
+CATEGORY = "TaiwanEhospital"
+PREFIX_LEN = 50
+
+THYROID_TOPIC_KEYWORDS = [
+    "甲狀腺癌", "甲狀腺結節", "甲狀腺腫", "甲狀腺炎",
+    "甲狀腺功能", "甲亢", "甲低", "甲狀腺亢進", "甲狀腺低下",
+    "甲狀腺手術", "甲狀腺切除", "甲狀腺超音波", "甲狀腺穿刺",
+    "碘131", "放射碘", "TSH", "甲促素",
+]
+
+
+def _is_thyroid(question: str) -> bool:
+    return any(kw in question for kw in THYROID_TOPIC_KEYWORDS)
+
+
+def _normalize(text: str) -> str:
+    return re.sub(r"\s+", "", text)[:PREFIX_LEN]
+
+
+def export_csv(jsonl_path: str, csv_path: str) -> None:
+    """
+    讀取 JSONL，過濾甲狀腺主題、去除重複（前50字相同），輸出乾淨 CSV。
+    """
+    records = []
+    with open(jsonl_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+
+    seen: set[str] = set()
+    kept = []
+    excluded_thyroid = 0
+    excluded_dup = 0
+
+    for r in records:
+        q = r.get("question_content", "")
+        if _is_thyroid(q):
+            excluded_thyroid += 1
+            continue
+        key = _normalize(q)
+        if key in seen:
+            excluded_dup += 1
+            continue
+        seen.add(key)
+        kept.append(r)
+
+    with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["No", "Category", "Question", "Answer_by_doctor", "Difficulty_by_doctor"])
+        for i, r in enumerate(kept, start=1):
+            writer.writerow([
+                i,
+                CATEGORY,
+                r.get("question_content", ""),
+                r.get("reply_content", ""),
+                "",
+            ])
+
+    logger.info(
+        "CSV 匯出完成：排除甲狀腺 %d 筆，排除重複 %d 筆，保留 %d 筆 → %s",
+        excluded_thyroid, excluded_dup, len(kept), csv_path,
+    )
+
 
 def load_existing_q_nos(output_path: str) -> set[str]:
     """讀取已存在的 output 檔案，回傳所有已抓取的 q_no 集合。"""
@@ -347,6 +420,10 @@ def main(output: str = "output.jsonl", delay: float = 1.0, since: str | None = N
             wait(delay)
 
     logger.info("執行完畢。成功：%d 筆，跳過（已存在）：%d 筆，失敗：%d 筆", success_count, skip_count, fail_count)
+
+    # 自動匯出乾淨 CSV
+    csv_path = os.path.splitext(output)[0] + "_clean.csv"
+    export_csv(output, csv_path)
 
 
 if __name__ == "__main__":
